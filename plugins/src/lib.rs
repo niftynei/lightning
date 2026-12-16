@@ -1493,7 +1493,9 @@ mod test {
         let mut hooks: HashMap<String, AsyncCallback<()>> = HashMap::new();
         hooks.insert(
             "openchannel2".to_string(),
-            Box::new(|_p, _r| Box::pin(async { Err(anyhow!("something broke in openchannel2")) })),
+            Box::new(|_p, _ctx, _r| {
+                Box::pin(async { Err(anyhow!("something broke in openchannel2")) })
+            }),
         );
 
         let driver = PluginDriver {
@@ -1538,7 +1540,7 @@ mod test {
         let mut hooks: HashMap<String, AsyncCallback<()>> = HashMap::new();
         hooks.insert(
             "htlc_accepted".to_string(),
-            Box::new(|_p, _r| {
+            Box::new(|_p, _ctx, _r| {
                 Box::pin(async {
                     panic!("hook handler explicitly panicked!");
                 })
@@ -1653,7 +1655,7 @@ mod test {
         let mut hooks: HashMap<String, AsyncCallback<()>> = HashMap::new();
         hooks.insert(
             "db_write".to_string(),
-            Box::new(|_p, _r| Box::pin(async { Err(anyhow!("db disk full")) })),
+            Box::new(|_p, _ctx, _r| Box::pin(async { Err(anyhow!("db disk full")) })),
         );
 
         let driver = PluginDriver {
@@ -1698,7 +1700,7 @@ mod test {
         let mut rpcmethods: HashMap<String, AsyncCallback<()>> = HashMap::new();
         rpcmethods.insert(
             "recover".to_string(),
-            Box::new(|_p, _r| Box::pin(async { Err(anyhow!("recover rpc failed")) })),
+            Box::new(|_p, _ctx, _r| Box::pin(async { Err(anyhow!("recover rpc failed")) })),
         );
 
         let driver = PluginDriver {
@@ -1873,7 +1875,7 @@ mod test {
         let mut rpcmethods: HashMap<String, AsyncCallback<()>> = HashMap::new();
         rpcmethods.insert(
             "sentinel".to_string(),
-            Box::new(|_p, _r| Box::pin(async { Ok(json!({"ok": true})) })),
+            Box::new(|_p, _ctx, _r| Box::pin(async { Ok(json!({"ok": true})) })),
         );
 
         let driver = PluginDriver {
@@ -2063,6 +2065,76 @@ mod test {
 
         assert!(master_read.next().await.is_none());
         join_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_rpc_progress_keeps_each_callers_id() {
+        let (mut client_write, server_read) = tokio::io::duplex(1024);
+        let mut framed_in = FramedRead::new(server_read, JsonRpcCodec::default());
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let (wait_handle, _) = tokio::sync::watch::channel(ShutdownState::Running);
+        let plugin = Plugin {
+            state: (),
+            options: HashMap::new(),
+            option_values: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            configuration: dummy_configuration(),
+            wait_handle,
+            sender,
+        };
+        let method =
+            RpcMethodBuilder::new_with_context("scan", |_plugin, context, params| async move {
+                let position = params["position"].as_u64().unwrap() as u32;
+                context.progress(position, 100, None).await?;
+                Ok(json!({"position": position}))
+            })
+            .build();
+        let driver = PluginDriver {
+            plugin,
+            rpcmethods: HashMap::from([(method.name, method.callback)]),
+            setconfig_callback: None,
+            hooks: HashMap::new(),
+            subscriptions: HashMap::new(),
+            wildcard_subscription: None,
+        };
+        for (id, position) in [(json!(42), 7), (json!("other-caller"), 19)] {
+            let request = json!({"jsonrpc": "2.0", "id": id, "method": "scan", "params": {"position": position}});
+            client_write
+                .write_all(format!("{request}\n\n").as_bytes())
+                .await
+                .unwrap();
+            driver
+                .dispatch_message(framed_in.next().await, &driver.plugin)
+                .unwrap();
+        }
+        let mut messages = Vec::new();
+        for _ in 0..4 {
+            messages.push(
+                tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        for (id, position) in [(json!(42), 7), (json!("other-caller"), 19)] {
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|message| message["method"] == "progress"
+                        && message["params"]["id"] == id
+                        && message["params"]["num"] == position)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(
+                        |message| message["id"] == id && message["result"]["position"] == position
+                    )
+                    .count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]
