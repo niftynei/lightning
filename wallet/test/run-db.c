@@ -454,6 +454,111 @@ static bool test_empty_db_migrate(struct lightningd *ld)
 	return true;
 }
 
+/* Test the actual migration dispatcher on the two deployed bwatch schema
+ * versions, and on an upstream wallet sharing the latter version number. */
+static bool test_deployed_bwatch_upgrade(struct lightningd *ld,
+					int initial_version, bool has_failmsg)
+{
+	const char *setup[] = {
+		SQL("CREATE TABLE version (version INTEGER)"),
+		SQL("INSERT INTO version VALUES (285)"),
+		SQL("CREATE TABLE vars (name TEXT PRIMARY KEY, val TEXT, intval INTEGER, blobval BLOB)"),
+		SQL("INSERT INTO vars (name, intval) VALUES ('data_version', 0)"),
+		SQL("CREATE TABLE db_upgrades (upgrade_from INTEGER, lightning_version TEXT)"),
+		SQL("CREATE TABLE channel_funding_inflights (id INTEGER PRIMARY KEY, funding_feerate INTEGER, remote_funding BLOB)"),
+		SQL("INSERT INTO channel_funding_inflights VALUES (1, -1, NULL), (2, 1000001, X'01'), (3, 0, NULL), (4, NULL, NULL), (5, 500, NULL), (6, 1000000, NULL), (7, 253, NULL)"),
+		SQL("CREATE TABLE channels (id INTEGER PRIMARY KEY)"),
+		SQL("INSERT INTO channels VALUES (1)"),
+		SQL("CREATE TABLE forwards (id INTEGER PRIMARY KEY)"),
+		SQL("INSERT INTO forwards VALUES (1)"),
+		SQL("CREATE TABLE payments (id INTEGER PRIMARY KEY)"),
+		SQL("INSERT INTO payments VALUES (1)"),
+		SQL("CREATE TABLE transactions (id BLOB PRIMARY KEY, blockheight INTEGER, rawtx BLOB)"),
+		SQL("INSERT INTO transactions VALUES (X'89ab', NULL, X'cdef')"),
+		SQL("CREATE TABLE our_txs (txid BLOB PRIMARY KEY, blockheight INTEGER NOT NULL, txindex INTEGER NOT NULL DEFAULT 0, rawtx BLOB)"),
+		SQL("INSERT INTO our_txs VALUES (X'0123', 100, 2, X'4567')"),
+		SQL("CREATE TABLE our_outputs (txid BLOB, outnum INTEGER, satoshis BIGINT, PRIMARY KEY (txid, outnum))"),
+		SQL("INSERT INTO our_outputs VALUES (X'0123', 0, 123456)")
+	};
+	const int expected[] = {1000000, 1000000, 253, 253, 500, 1000000, 253};
+	struct db *db = create_test_db();
+	struct db_stmt *stmt;
+	bool upgrade_ok = true;
+	bool *saved_upgrade_ok = ld->db_upgrade_ok;
+
+	CHECK(db);
+	CHECK(dbmigrations[285].func == migrate_backfill_bwatch_tables);
+	ld->db_upgrade_ok = &upgrade_ok;
+	db_begin_transaction(db);
+	for (size_t i = 0; i < ARRAY_SIZE(setup); i++) {
+		stmt = db_prepare_v2(db, setup[i]);
+		db_exec_prepared_v2(take(stmt));
+	}
+	stmt = db_prepare_v2(db, SQL("UPDATE version SET version=?;"));
+	db_bind_int(stmt, initial_version);
+	db_exec_prepared_v2(take(stmt));
+	if (initial_version == 287) {
+		/* Both version-287 histories already applied the ceiling repair. */
+		stmt = db_prepare_v2(db, SQL("UPDATE channel_funding_inflights SET funding_feerate=1000000 WHERE funding_feerate < 0 OR funding_feerate > 1000000"));
+		db_exec_prepared_v2(take(stmt));
+	}
+	if (has_failmsg) {
+		stmt = db_prepare_v2(db, SQL("ALTER TABLE payments ADD failmsg BLOB;"));
+		db_exec_prepared_v2(take(stmt));
+		stmt = db_prepare_v2(db, SQL("UPDATE payments SET failmsg=X'789a' WHERE id=1"));
+		db_exec_prepared_v2(take(stmt));
+	}
+	db_commit_transaction(db);
+
+	db_begin_transaction(db);
+	CHECK(db_migrate(ld, db, NULL));
+	CHECK(db_get_version(db) == ARRAY_SIZE(dbmigrations) - 1);
+	stmt = db_prepare_v2(db, SQL("SELECT funding_feerate FROM channel_funding_inflights ORDER BY id"));
+	db_query_prepared(stmt);
+	for (size_t i = 0; i < ARRAY_SIZE(expected); i++) {
+		CHECK(db_step(stmt));
+		CHECK(db_col_int(stmt, "funding_feerate") == expected[i]);
+	}
+	CHECK(!db_step(stmt));
+	tal_free(stmt);
+	stmt = db_prepare_v2(db, has_failmsg
+		? SQL("SELECT COUNT(*) AS n FROM payments WHERE id=1 AND failmsg=X'789a'")
+		: SQL("SELECT COUNT(*) AS n FROM payments WHERE id=1 AND failmsg IS NULL"));
+	db_query_prepared(stmt);
+	CHECK(db_step(stmt));
+	CHECK(db_col_int(stmt, "n") == 1);
+	tal_free(stmt);
+	stmt = db_prepare_v2(db, SQL("SELECT COUNT(*) AS n FROM our_txs WHERE txid=X'0123' AND blockheight=100 AND txindex=2 AND rawtx=X'4567'"));
+	db_query_prepared(stmt);
+	CHECK(db_step(stmt));
+	CHECK(db_col_int(stmt, "n") == 1);
+	tal_free(stmt);
+	stmt = db_prepare_v2(db, SQL("SELECT COUNT(*) AS n FROM our_outputs WHERE txid=X'0123' AND outnum=0 AND satoshis=123456"));
+	db_query_prepared(stmt);
+	CHECK(db_step(stmt));
+	CHECK(db_col_int(stmt, "n") == 1);
+	tal_free(stmt);
+	/* New upstream migrations must still run after compatibility repair. */
+	stmt = db_prepare_v2(db, SQL("SELECT COUNT(*) AS n FROM our_txs WHERE txid=X'89ab' AND blockheight=0 AND rawtx=X'cdef'"));
+	db_query_prepared(stmt);
+	CHECK(db_step(stmt));
+	CHECK(db_col_int(stmt, "n") == 1);
+	tal_free(stmt);
+	stmt = db_prepare_v2(db, SQL("SELECT funding_tx_index FROM channel_funding_inflights WHERE id=2"));
+	db_query_prepared(stmt);
+	CHECK(db_step(stmt));
+	CHECK(db_col_int(stmt, "funding_tx_index") == 1);
+	tal_free(stmt);
+	db_commit_transaction(db);
+
+	db_begin_transaction(db);
+	CHECK(!db_migrate(ld, db, NULL));
+	db_commit_transaction(db);
+	ld->db_upgrade_ok = saved_upgrade_ok;
+	tal_free(db);
+	return true;
+}
+
 static bool test_primitives(void)
 {
 	struct db_stmt *stmt;
@@ -592,7 +697,7 @@ int main(int argc, char *argv[])
 {
 	bool ok = true;
 	/* Dummy for migration hooks */
-	struct lightningd *ld = tal(NULL, struct lightningd);
+	struct lightningd *ld = talz(NULL, struct lightningd);
 
 	common_setup(argv[0]);
 	ld->config = test_config;
@@ -600,6 +705,9 @@ int main(int argc, char *argv[])
 	/* We do a runtime test here, so we still check compile! */
 	if (HAVE_SQLITE3) {
 		ok &= test_empty_db_migrate(ld);
+		ok &= test_deployed_bwatch_upgrade(ld, 285, false);
+		ok &= test_deployed_bwatch_upgrade(ld, 287, false);
+		ok &= test_deployed_bwatch_upgrade(ld, 287, true);
 		ok &= test_vars(ld);
 		ok &= test_primitives();
 		ok &= test_manip_columns();

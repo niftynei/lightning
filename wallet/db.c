@@ -19,6 +19,39 @@
 #include <wallet/psbt_fixup.h>
 #include <wire/wire_sync.h>
 
+/* The deployed v26.06.9-bwatch fork used 286/287 for the two feerate
+ * repairs. Upstream used 286 for payments.failmsg and 287/288 for those
+ * repairs. Reconcile this one historical schema before continuing with
+ * upstream's migration sequence; do not allocate another fork-only index.
+ * Schema inspection also leaves an upstream version-287 wallet untouched. */
+static void repair_deployed_bwatch_schema(struct db *db)
+{
+	struct db_stmt *stmt;
+	bool has_failmsg;
+
+	if (streq(db->config->name, "sqlite3")) {
+		stmt = db_prepare_v2(db,
+			SQL("SELECT COUNT(*) AS n FROM pragma_table_info('payments')"
+			    " WHERE name = 'failmsg'"));
+	} else {
+		assert(streq(db->config->name, "postgres"));
+		stmt = db_prepare_v2(db,
+			SQL("SELECT COUNT(*) AS n FROM pg_attribute"
+			    " WHERE attrelid = 'payments'::regclass"
+			    " AND attname = 'failmsg' AND NOT attisdropped"));
+	}
+	db_query_prepared(stmt);
+	if (!db_step(stmt))
+		db_fatal(db, "Could not inspect version-287 payments schema");
+	has_failmsg = db_col_int(stmt, "n") != 0;
+	tal_free(stmt);
+
+	if (!has_failmsg) {
+		stmt = db_prepare_v2(db, SQL("ALTER TABLE payments ADD failmsg BLOB;"));
+		db_exec_prepared_v2(take(stmt));
+	}
+}
+
 /**
  * db_migrate - Apply all remaining migrations from the current version
  */
@@ -57,6 +90,10 @@ static bool db_migrate(struct lightningd *ld, struct db *db,
 		log_info(ld->log, "Updating database from version %u to %u",
 			 current, available);
 	}
+
+	/* Respect database-upgrade permission above before repairing anything. */
+	if (current == 287 && current < available)
+		repair_deployed_bwatch_schema(db);
 
 	while (current < available) {
 		current++;
