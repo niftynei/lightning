@@ -5954,11 +5954,11 @@ def test_bwatch_wallet_scan_follows_spends_in_one_block_pass(
     spend_txid = bitcoind.rpc.sendrawtransaction(spend_hex)
     bitcoind.generate_block(1)
     bitcoind.generate_block(20)
-    wait_bwatch_caught_up(l1)
-
-    # bwatch can reach the tip before lightningd updates getinfo.
+    # Both block consumers must catch up; an old idle log entry cannot
+    # establish the upper bound of a new historical scan.
     sync_blockheight(bitcoind, [l1])
-    current_height = l1.rpc.getinfo()['blockheight']
+    current_height = bitcoind.rpc.getblockcount()
+    wait_for(lambda: l1.rpc.call('bwatch-status')['current_height'] == current_height)
     fetched = []
 
     def count_historical_fetch(req):
@@ -6046,8 +6046,11 @@ def test_bwatch_rescan_watch_set_is_owner_scoped(
     historical_height = bitcoind.generate_block(1)[0]
     historical_height = bitcoind.rpc.getblockheader(historical_height)['height']
     bitcoind.generate_block(20)
-    wait_bwatch_caught_up(l1)
-    current_height = l1.rpc.getinfo()['blockheight']
+    # Old idle log entries can precede the newly mined blocks. Wait for both
+    # consumers to reach Bitcoin's tip before fixing the rescan range.
+    sync_blockheight(bitcoind, [l1])
+    current_height = bitcoind.rpc.getblockcount()
+    wait_for(lambda: l1.rpc.call('bwatch-status')['current_height'] == current_height)
     start_height = historical_height
     second_spk = "76a914" + "52" * 20 + "88ac"
     selected = ['plugin/test/wallet/0', 'plugin/test/wallet/1']
